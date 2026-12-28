@@ -49,6 +49,12 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
 
     address payable immutable private _balancerManager;
     IVault _vault;
+
+    //security and currency held for traders (open orders and unclaimed trades), in token decimals
+    mapping(address => uint256) private _escrowed;
+
+    //set when the balancer manager exits the pool, after which no new orders are taken
+    bool private _closed;
     
     event TradeReport(
         address indexed security,
@@ -131,13 +137,40 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
         return _MIN_ORDER_SIZE;
     }
 
+    function getEscrowed(address token) external view returns (uint256) {
+        return _escrowed[token];
+    }
+
+    function isClosed() external view returns (bool) {
+        return _closed;
+    }
+
     function onSwap(
         SwapRequest memory request,
         uint256[] memory balances,
         uint256 indexIn,
         uint256 indexOut
-    ) public override onlyVault(request.poolId) whenNotPaused returns (uint256) {
-        require (request.kind == IVault.SwapKind.GIVEN_IN || request.kind == IVault.SwapKind.GIVEN_OUT, "Invalid swap");
+    ) public override onlyVault(request.poolId) whenNotPaused returns (uint256 amountOut) {
+        require(request.kind == IVault.SwapKind.GIVEN_IN, "Invalid swap");
+        uint256 amountIn = request.amount;
+        address tokenIn = address(request.tokenIn);
+        address tokenOut = address(request.tokenOut);
+        amountOut = _swap(request, balances, indexIn, indexOut);
+        //security or currency paid in is held for the trader, and what is paid out must have been held for traders
+        if(tokenIn == _security || tokenIn == _currency){
+            require(!_closed, "Pool is closed");
+            _escrowed[tokenIn] = Math.add(_escrowed[tokenIn], amountIn);
+        }
+        if(tokenOut == _security || tokenOut == _currency)
+            _escrowed[tokenOut] = Math.sub(_escrowed[tokenOut], amountOut);
+    }
+
+    function _swap(
+        SwapRequest memory request,
+        uint256[] memory balances,
+        uint256 indexIn,
+        uint256 indexOut
+    ) private returns (uint256) {
         require(request.tokenOut == IERC20(_currency) ||
                 request.tokenOut == IERC20(_security) ||
                 request.tokenOut == IERC20(this) ||
@@ -154,10 +187,7 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
         bytes32 ref;
         uint256 amount;        
 
-        if (request.kind == IVault.SwapKind.GIVEN_IN) 
-            request.amount = _upscale(request.amount, scalingFactors[indexIn]);
-        else if (request.kind == IVault.SwapKind.GIVEN_OUT)
-            request.amount = _upscale(request.amount, scalingFactors[indexOut]);
+        request.amount = _upscale(request.amount, scalingFactors[indexIn]);
 
         if(request.tokenIn==IERC20(_currency) && request.kind==IVault.SwapKind.GIVEN_IN)
             require(balances[_currencyIndex]>=request.amount, "Insufficient currency balance");
@@ -169,50 +199,9 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
         if(request.userData.length!=0){
             (otype, tp) = abi.decode(request.userData, (bytes32, uint256));
             ref = "Limit";    
-            if(otype == ""){          
-                ITrade.trade memory tradeToReport = _orderbook.getTrade(request.from, tp);
-                ref = _orderbook.getOrder(tradeToReport.partyAddress == request.from 
-                                            ? tradeToReport.partyRef : tradeToReport.counterpartyRef)
-                                            .tokenIn==_security ? bytes32("security") : bytes32("currency");                
-                
-                if(request.tokenOut==IERC20(_security) && request.kind==IVault.SwapKind.GIVEN_IN){
-                    amount = tradeToReport.securityTraded;
-                    require(tradeToReport.currencyTraded==request.amount, "Insufficient pool tokens swapped in for security");
-                }
-                else if(request.tokenOut==IERC20(_currency) && request.kind==IVault.SwapKind.GIVEN_IN){
-                    amount = tradeToReport.currencyTraded;
-                    require(tradeToReport.securityTraded==request.amount, "Insufficient pool tokens swapped in for currency");
-                }
-                else
-                    _revert(Errors.UNHANDLED_BY_SECONDARY_POOL);
-
-                bytes32 orderType;
-                if (request.tokenOut == IERC20(_currency) && request.tokenIn == IERC20(this)) {
-                    orderType = "Sell";
-                } 
-                else if (request.tokenOut == IERC20(_security) && request.tokenIn == IERC20(this)) {
-                    orderType = "Buy";
-                }
-                else
-                    _revert(Errors.UNHANDLED_BY_SECONDARY_POOL);
-
-                emit TradeReport(
-                    _security,
-                    tradeToReport.partyAddress == request.from ? tradeToReport.partyRef : tradeToReport.counterpartyRef,
-                    ref==bytes32("security") ? _orderbook.getOrder(tradeToReport.partyRef).party : _orderbook.getOrder(tradeToReport.counterpartyRef).party,
-                    ref==bytes32("currency") ? _orderbook.getOrder(tradeToReport.partyRef).party : _orderbook.getOrder(tradeToReport.counterpartyRef).party,
-                    orderType,
-                    tradeToReport.currencyTraded.divDown(tradeToReport.securityTraded),                    
-                    _currency,
-                    amount,
-                    tradeToReport.dt
-                );
-                tradeToReport.securityTraded = _downscaleDown(tradeToReport.securityTraded, _scalingFactorSecurity);
-                tradeToReport.currencyTraded = _downscaleDown(tradeToReport.currencyTraded, _scalingFactorCurrency);
-                //ISettlor(_balancerManager).requestSettlement(tradeToReport, _orderbook);
-                _orderbook.removeTrade(request.from, tp);
-                // The amount given is for token out, the amount calculated is for token in
-                return _downscaleDown(amount, scalingFactors[indexOut]);
+            if(otype == ""){
+                //claim of a trade, with pool tokens paid in for what the party is owed
+                return _claimTrade(request, tp, scalingFactors[indexOut]);
             }
             else if(otype == ref && tp!=0){ 
                 // is a limit order
@@ -225,7 +214,7 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
                 //cancel order with otype having order ref [hash value]
                 if ((request.tokenOut == IERC20(_security) || request.tokenOut == IERC20(_currency)) 
                         && request.tokenIn == IERC20(this) && request.kind==IVault.SwapKind.GIVEN_IN) {
-                    amount = _orderbook.cancelOrder(otype, request.from);
+                    amount = _orderbook.cancelOrder(otype, request.from, address(request.tokenOut));
                     require(amount==request.amount, "Insufficient pool tokens swapped in");
                     emit OrderBook(request.from, address(request.tokenIn), address(request.tokenOut), request.amount, tp, block.timestamp, otype);
                     // The amount given is for token out, the amount calculated is for token in
@@ -237,18 +226,16 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
             else if(otype.length == 32 && tp != 0){
                 //edit order with otype having order ref [hash value]
                 if (request.tokenIn == IERC20(this) && request.kind==IVault.SwapKind.GIVEN_IN) {
-                    //request amount (security, currency) is less than original amount, so some BPT is returned to the pool
+                    //order is reduced by the pool tokens paid in, and as much of the order's token is paid out
                     amount = _orderbook.editOrder(otype, tp, request);
-                    amount = Math.sub(amount, request.amount);
                     emit OrderBook(request.from, address(request.tokenOut), address(request.tokenIn), amount, tp, block.timestamp, otype);
                     //security or currency tokens are paid out for bpt to be paid in
-                    return _downscaleDown(amount, scalingFactors[indexOut]);
+                    return _downscaleDown(request.amount, scalingFactors[indexOut]);
                 } 
                 else if (request.tokenOut == IERC20(this) && request.kind==IVault.SwapKind.GIVEN_IN) {
                     //request amount (security, currency) is more than original amount, so additional BPT is paid out from the pool
-                    amount = _orderbook.editOrder(otype, tp, request);
-                    amount = Math.add(request.amount, amount);
                     require(balances[_bptIndex] >= request.amount, "INSUFFICIENT_INTERNAL_BALANCE");
+                    amount = _orderbook.editOrder(otype, tp, request);
                     emit OrderBook(request.from, address(request.tokenIn), address(request.tokenOut), amount, tp, block.timestamp, otype);
                     // bpt tokens equivalent to amount requested adjusted to existing amount are exiting the Pool, so we round down.
                     return _downscaleDown(request.amount, scalingFactors[indexOut]);  
@@ -287,6 +274,31 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
         return _downscaleDown(request.amount, scalingFactors[indexOut]);
     }
 
+    function _claimTrade(SwapRequest memory request, uint256 tp, uint256 scalingFactorOut) private returns (uint256) {
+        _require(request.tokenIn == IERC20(this), Errors.UNHANDLED_BY_SECONDARY_POOL);
+        (ITrade.trade memory tradeToReport, Orderbook.Claim memory claim) = _orderbook.claimTrade(request.from, tp);
+        require(address(request.tokenOut) == claim.token, "Trade can not be claimed in this token");
+        require(request.amount == claim.bptIn, "Insufficient pool tokens swapped in");
+        bool sell = claim.token == _currency;
+        emit TradeReport(
+            _security,
+            claim.orderRef,
+            sell ? request.from : claim.counterparty,
+            sell ? claim.counterparty : request.from,
+            sell ? bytes32("Sell") : bytes32("Buy"),
+            tradeToReport.securityTraded == 0 ? 0 : tradeToReport.currencyTraded.divDown(tradeToReport.securityTraded),
+            _currency,
+            claim.amount,
+            tradeToReport.dt
+        );
+        // the order book records amounts scaled to 18 decimals, and the manager settles them in the decimals of the tokens
+        tradeToReport.securityTraded = _downscaleDown(tradeToReport.securityTraded, _scalingFactorSecurity);
+        tradeToReport.currencyTraded = _downscaleDown(tradeToReport.currencyTraded, _scalingFactorCurrency);
+        ISettlor(_balancerManager).requestSettlement(tradeToReport, _orderbook);
+        // The amount given is for token out, the amount calculated is for token in
+        return _downscaleDown(claim.amount, scalingFactorOut);
+    }
+
     function _onInitializePool(
         bytes32,
         address sender,
@@ -321,34 +333,37 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
 
     function _onExitPool(
         bytes32,
-        address,
+        address sender,
         address,
         uint256[] memory balances,
         uint256,
         uint256,
         uint256[] memory,
         bytes memory userData
-    ) internal pure override returns (uint256 bptAmountIn, uint256[] memory amountsOut) {
+    ) internal override returns (uint256 bptAmountIn, uint256[] memory amountsOut) {
+        //only the balancer manager can close the pool
+        _require(sender == _balancerManager, Errors.UNHANDLED_BY_SECONDARY_POOL);
         SecondaryPoolUserData.ExitKind kind = userData.exitKind();
         if (kind != SecondaryPoolUserData.ExitKind.EXACT_BPT_IN_FOR_TOKENS_OUT) {
             //usually exit pool reverts
             _revert(Errors.UNHANDLED_BY_SECONDARY_POOL);
         } else {
             (bptAmountIn, amountsOut) = _exit(balances, userData);
+            _closed = true;
         }
     }
 
     function _exit(uint256[] memory balances, bytes memory userData)
         private
-        pure
+        view
         returns (uint256, uint256[] memory)
     {   
         uint256 bptAmountIn = userData.exactBptInForTokensOut();
         uint256[] memory amountsOut = new uint256[](balances.length);
-        for (uint256 i = 0; i < balances.length; i++) {
-                amountsOut[i] = balances[i];
-        }
-
+        //what is held for traders stays in the pool to be claimed or cancelled, and so do the pool tokens
+        //that traders pay in to do so. Balances are upscaled, so are the amounts held for traders.
+        amountsOut[_securityIndex] = Math.sub(balances[_securityIndex], _upscale(_escrowed[_security], _scalingFactorSecurity));
+        amountsOut[_currencyIndex] = Math.sub(balances[_currencyIndex], _upscale(_escrowed[_currency], _scalingFactorCurrency));
         return (bptAmountIn, amountsOut);
     }
 
@@ -392,4 +407,12 @@ contract SecondaryIssuePool is BasePool, IGeneralPool {
         return scalingFactors;
     }
 
+    // Recovery mode exits are not supported: tokens leave the pool only through the manager's exits
+    function _doRecoveryModeExit(
+        uint256[] memory,
+        uint256,
+        bytes memory
+    ) internal pure override returns (uint256, uint256[] memory) {
+        _revert(Errors.UNIMPLEMENTED);
+    }
 }

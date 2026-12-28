@@ -2,231 +2,60 @@
 pragma solidity ^0.7.0;
 pragma experimental ABIEncoderV2;
 
-import "@balancer-labs/v2-solidity-utils/contracts/math/Math.sol";
-
+// Binary heaps of orders. The buy order book is a max heap as sellers want the best (highest) price,
+// the sell order book is a min heap as buyers want the best (lowest) price.
+// Each heap keeps the position of every order in it, so that any order can be edited or removed.
 abstract contract Heap {
-    
+
     struct Node {
         uint256 price;
         bytes32 ref;
     }
 
     Node[] internal _buyOrderbook;
+    // position + 1 of an order in the buy order book, 0 if the order is not in it
     mapping(bytes32 => uint256) private _buyIndex;
 
     Node[] internal _sellOrderbook;
+    // position + 1 of an order in the sell order book, 0 if the order is not in it
     mapping(bytes32 => uint256) private _sellIndex;
 
-    // Inserts a buy order into heap
-    // Buy orderbook needs to be a max heap as sellers want the best price
     function insertBuyOrder(uint256 _value, bytes32 _ref) internal {
-        // Add the price of the order at the end of the heap
-        _buyOrderbook.push(Node(_value, _ref));
-
-        // Start at the end of the heap
-        uint256 currentIndex = Math.sub(_buyOrderbook.length, 1);
-
-        // Bubble up the value until it reaches it's correct place (i.e. it is smaller than it's parent)
-        uint256 parentIndex = Math.div(currentIndex, 2, false);
-
-        while (
-            currentIndex > 0 &&
-            _buyOrderbook[parentIndex].price < _buyOrderbook[currentIndex].price
-        ) {
-            // If the parent value is lower than our current value, we swap them
-            Node memory temp = _buyOrderbook[parentIndex];
-            _buyOrderbook[parentIndex] = _buyOrderbook[currentIndex];
-            _buyIndex[_buyOrderbook[currentIndex].ref] = parentIndex;
-            _buyOrderbook[currentIndex] = temp;
-            _buyIndex[temp.ref] = currentIndex;
-
-            // change our current Index to go up to the parent
-            currentIndex = parentIndex;
-            parentIndex = Math.div(currentIndex, 2, false);
-        }
+        _insert(_buyOrderbook, _buyIndex, _value, _ref, true);
     }
 
-    // Inserts a sell order into heap
-    // Sell orderbook needs to be a min heap as buyers want the least price
     function insertSellOrder(uint256 _value, bytes32 _ref) internal {
-        // Add the price of the order at the end of the heap
-        _sellOrderbook.push(Node(_value, _ref));
-
-        // Start at the end of the heap
-        uint256 currentIndex = Math.sub(_sellOrderbook.length, 1);
-
-        // Bubble up the value until it reaches it's correct place (i.e. it is larger than it's parent)
-        uint256 parentIndex = Math.div(currentIndex, 2, false);
-
-        while (
-            currentIndex > 0 &&
-            _sellOrderbook[parentIndex].price > _sellOrderbook[currentIndex].price
-        ) {
-            // If the parent value is larger than our current value, we swap them
-            Node memory temp = _sellOrderbook[parentIndex];
-            _sellOrderbook[parentIndex] = _sellOrderbook[currentIndex];
-            _sellIndex[_sellOrderbook[currentIndex].ref] = parentIndex;
-            _sellOrderbook[currentIndex] = temp;
-            _sellIndex[temp.ref] = currentIndex;
-
-            // change our current Index to go up to the parent
-            currentIndex = parentIndex;
-            parentIndex = Math.div(currentIndex, 2, false);
-        }
+        _insert(_sellOrderbook, _sellIndex, _value, _ref, false);
     }
 
-    // removeBuyOrder pops off the root element of the max heap and rebalances the heap
-    // This function is to be used when we need to find the max buy price for a new sell order
+    // pops off the root of the max heap, used to find the max buy price for a new sell order
     function removeBuyOrder() internal returns (Node memory) {
-        // Ensure the heap exists
         require(_buyOrderbook.length > 0, "Orderbook is empty");
-
-        // take the root ref of the heap
-        Node memory toReturn = _buyOrderbook[0];
-
-        // Takes the last element of the array and put it at the root
-        _buyOrderbook[0] = _buyOrderbook[Math.sub(_buyOrderbook.length, 1)];
-        _buyIndex[_buyOrderbook[0].ref] = 0;
-
-        // Delete the last element from the array
-        _buyOrderbook.pop();
-
-        // Start at the top
-        uint256 currentIndex = 0;
-
-        // Bubble down
-        //when we need to find the max buy price for a new sell order
-        if(_buyOrderbook.length > 0)
-            bubbleDownForMax(currentIndex);
-
-        // finally, return the top of the heap
-        return toReturn;
+        return _removeAt(_buyOrderbook, _buyIndex, 0, true);
     }
 
-    // removeSellOrder pops off the root element of the min heap and rebalances the heap
-    // This function is to be used when we need to find the min sell price for a new buy order
+    // pops off the root of the min heap, used to find the min sell price for a new buy order
     function removeSellOrder() internal returns (Node memory) {
-        // Ensure the heap exists
         require(_sellOrderbook.length > 0, "Orderbook is empty");
-
-        // take the root ref of the heap
-        Node memory toReturn = _sellOrderbook[0];
-
-        // Takes the last element of the array and put it at the root
-        _sellOrderbook[0] = _sellOrderbook[Math.sub(_sellOrderbook.length, 1)];
-        _sellIndex[_sellOrderbook[0].ref] = 0;
-
-        // Delete the last element from the array
-        _sellOrderbook.pop();
-
-        // Start at the top
-        uint256 currentIndex = 0;
-
-        // Bubble down
-        //when we need to find the min sell price for a new buy order
-        if(_sellOrderbook.length > 0)
-            bubbleDownForMin(currentIndex);
-        
-        // finally, return the top of the heap
-        return toReturn;
-    }
-
-    function bubbleDownForMax(uint256 currentIndex) private {
-        while (Math.mul(currentIndex, 2) < Math.sub(_buyOrderbook.length, 1)) {
-            // get the current index of the children
-            uint256 j = Math.mul(currentIndex, 2);
-
-            // left child value
-            uint256 leftChild = _buyOrderbook[j].price;
-            // right child value
-            uint256 rightChild = _buyOrderbook[Math.add(j, 1)].price;
-
-            // Compare the left and right child. if the rightChild is greater, then point j to it's index
-            if (leftChild < rightChild) {
-                j = Math.add(j, 1);
-            }
-
-            // compare the current parent value with the highest child, if the parent is greater, we're done
-            if (_buyOrderbook[currentIndex].price > _buyOrderbook[j].price) {
-                break;
-            }
-
-            // else swap the value
-            Node memory tempOrder = _buyOrderbook[currentIndex];
-            _buyOrderbook[currentIndex] = _buyOrderbook[j];
-            _buyIndex[_buyOrderbook[j].ref] = currentIndex;
-            _buyOrderbook[j] = tempOrder;
-            _buyIndex[tempOrder.ref] = j;
-
-            // and let's keep going down the heap
-            currentIndex = j;
-        }
-    }
-
-    function bubbleDownForMin(uint256 currentIndex) private {
-        while (Math.mul(currentIndex, 2) < Math.sub(_sellOrderbook.length, 1)) {
-            // get the current index of the children
-            uint256 j = Math.mul(currentIndex, 2);
-
-            // left child value
-            uint256 leftChild = _sellOrderbook[j].price;
-            // right child value
-            uint256 rightChild = _sellOrderbook[Math.add(j, 1)].price;
-
-            // Compare the left and right child. if the rightChild is lesser, then point j to it's index
-            if (leftChild > rightChild) {
-                j = Math.add(j, 1);
-            }
-
-            // compare the current parent value with the highest child, if the parent is lesser, we're done
-            if (_sellOrderbook[currentIndex].price < _sellOrderbook[j].price) {
-                break;
-            }
-
-            // else swap the value
-            Node memory tempOrder = _sellOrderbook[currentIndex];
-            _sellOrderbook[currentIndex] = _sellOrderbook[j];
-            _sellIndex[_sellOrderbook[j].ref] = currentIndex;
-            _sellOrderbook[j] = tempOrder;
-            _sellIndex[tempOrder.ref] = j;
-
-            // and let's keep going down the heap
-            currentIndex = j;
-        }
+        return _removeAt(_sellOrderbook, _sellIndex, 0, false);
     }
 
     function editOrderbook(uint256 price, bytes32 ref, bool buy) internal {
-        if(buy){
-            _buyOrderbook[_buyIndex[ref]].price = price;
-            if(_buyIndex[ref] == 0)
-                bubbleDownForMax(0);
-        }
-        else{
-            _sellOrderbook[_sellIndex[ref]].price = price; 
-            if(_sellIndex[ref] == 0)
-                bubbleDownForMin(0);
+        if (buy) _edit(_buyOrderbook, _buyIndex, price, ref, true);
+        else _edit(_sellOrderbook, _sellIndex, price, ref, false);
+    }
+
+    // removes an order from its order book, if it is in it
+    function cancelOrderbook(bytes32 ref, bool buy) internal {
+        if (buy) {
+            if (_buyIndex[ref] != 0) _removeAt(_buyOrderbook, _buyIndex, _buyIndex[ref] - 1, true);
+        } else {
+            if (_sellIndex[ref] != 0) _removeAt(_sellOrderbook, _sellIndex, _sellIndex[ref] - 1, false);
         }
     }
 
-    function cancelOrderbook(bytes32 ref, bool buy) internal {
-        if(buy){
-            if(_buyIndex[ref]==0){
-                removeBuyOrder();
-            }
-            else{
-                _buyOrderbook[_buyIndex[ref]] = _buyOrderbook[Math.sub(_buyOrderbook.length, 1)];
-                _buyOrderbook.pop();
-            }
-        }
-        else{
-            if(_sellIndex[ref]==0){
-                removeSellOrder();
-            }
-            else{
-                _sellOrderbook[_sellIndex[ref]] = _sellOrderbook[Math.sub(_sellOrderbook.length, 1)];
-                _sellOrderbook.pop();
-            }
-        }
+    function inOrderbook(bytes32 ref, bool buy) internal view returns (bool) {
+        return buy ? _buyIndex[ref] != 0 : _sellIndex[ref] != 0;
     }
 
     function getSellOrderbook() internal view returns (Node[] memory) {
@@ -243,6 +72,101 @@ abstract contract Heap {
 
     function getBestBuyPrice() internal view returns (uint256) {
         return _buyOrderbook[0].price;
+    }
+
+    function _insert(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 price,
+        bytes32 ref,
+        bool max
+    ) private {
+        require(index[ref] == 0, "Order already in orderbook");
+        heap.push(Node(price, ref));
+        index[ref] = heap.length;
+        _siftUp(heap, index, heap.length - 1, max);
+    }
+
+    function _edit(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 price,
+        bytes32 ref,
+        bool max
+    ) private {
+        require(index[ref] != 0, "Order not in orderbook");
+        heap[index[ref] - 1].price = price;
+        _siftDown(heap, index, index[ref] - 1, max);
+        _siftUp(heap, index, index[ref] - 1, max);
+    }
+
+    function _removeAt(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 position,
+        bool max
+    ) private returns (Node memory removed) {
+        removed = heap[position];
+        uint256 last = heap.length - 1;
+        if (position != last) {
+            heap[position] = heap[last];
+            index[heap[position].ref] = position + 1;
+        }
+        heap.pop();
+        delete index[removed.ref];
+        if (position < heap.length) {
+            _siftDown(heap, index, position, max);
+            _siftUp(heap, index, position, max);
+        }
+    }
+
+    // true if a should be nearer the root than b
+    function _before(Node storage a, Node storage b, bool max) private view returns (bool) {
+        return max ? a.price > b.price : a.price < b.price;
+    }
+
+    function _swapNodes(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 i,
+        uint256 j
+    ) private {
+        Node memory temp = heap[i];
+        heap[i] = heap[j];
+        heap[j] = temp;
+        index[heap[i].ref] = i + 1;
+        index[heap[j].ref] = j + 1;
+    }
+
+    function _siftUp(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 position,
+        bool max
+    ) private {
+        while (position > 0) {
+            uint256 parent = (position - 1) / 2;
+            if (!_before(heap[position], heap[parent], max)) break;
+            _swapNodes(heap, index, position, parent);
+            position = parent;
+        }
+    }
+
+    function _siftDown(
+        Node[] storage heap,
+        mapping(bytes32 => uint256) storage index,
+        uint256 position,
+        bool max
+    ) private {
+        uint256 length = heap.length;
+        while (true) {
+            uint256 child = 2 * position + 1;
+            if (child >= length) break;
+            if (child + 1 < length && _before(heap[child + 1], heap[child], max)) child = child + 1;
+            if (!_before(heap[child], heap[position], max)) break;
+            _swapNodes(heap, index, position, child);
+            position = child;
+        }
     }
 
 }
