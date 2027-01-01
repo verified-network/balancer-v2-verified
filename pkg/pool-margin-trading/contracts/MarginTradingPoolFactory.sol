@@ -13,11 +13,28 @@ import "@balancer-labs/v2-pool-utils/contracts/factories/FactoryWidePauseWindow.
 import "./MarginTradingPool.sol";
 import "./interfaces/IMarginTradingPoolFactory.sol";
 
-contract MarginTradingPoolFactory is BasePoolFactory, FactoryWidePauseWindow {
+contract MarginTradingPoolFactory is BasePoolFactory {
     constructor(IVault vault, IProtocolFeePercentagesProvider protocolFeeProvider) 
-        BasePoolFactory(vault, protocolFeeProvider, type(MarginTradingPool).creationCode)
+        BasePoolFactory(
+            vault,
+            protocolFeeProvider,
+            _INITIAL_PAUSE_WINDOW_DURATION,
+            _BUFFER_PERIOD_DURATION,
+            type(MarginTradingPool).creationCode
+        )
     {
         // solhint-disable-previous-line no-empty-blocks
+    }
+
+    // the pause window and buffer period of the factories before they were configurable
+    uint256 private constant _INITIAL_PAUSE_WINDOW_DURATION = 90 days;
+    uint256 private constant _BUFFER_PERIOD_DURATION = 30 days;
+
+    // pools are created with create2: a salt per pool, so that pools of the same parameters do not collide
+    uint256 private _nonce;
+
+    function _nextSalt() private returns (bytes32) {
+        return keccak256(abi.encode(msg.sender, _nonce++));
     }
 
     function create(
@@ -34,7 +51,9 @@ contract MarginTradingPoolFactory is BasePoolFactory, FactoryWidePauseWindow {
                     pauseWindowDuration,
                     bufferPeriodDuration,
                     msg.sender
-                ));
+                ),
+                _nextSalt()
+            );
     }
 
 }
