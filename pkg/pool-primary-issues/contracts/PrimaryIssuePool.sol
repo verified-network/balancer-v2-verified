@@ -340,7 +340,7 @@ contract PrimaryIssuePool is IPrimaryPool, BasePool, IGeneralPool {
 
     function _onExitPool(
         bytes32,
-        address,
+        address sender,
         address,
         uint256[] memory balances,
         uint256,
@@ -348,6 +348,8 @@ contract PrimaryIssuePool is IPrimaryPool, BasePool, IGeneralPool {
         uint256[] memory,
         bytes memory userData
     ) internal view override returns (uint256 bptAmountIn, uint256[] memory amountsOut) {
+        //only the balancer manager can close the issue, as subscriptions and unsold securities are paid out
+        _require(sender == _balancerManager, Errors.UNHANDLED_BY_PRIMARY_POOL);
         PrimaryPoolUserData.ExitKind kind = userData.exitKind();
         if (kind != PrimaryPoolUserData.ExitKind.EXACT_BPT_IN_FOR_TOKENS_OUT) {
             //usually exit pool reverts
@@ -412,5 +414,14 @@ contract PrimaryIssuePool is IPrimaryPool, BasePool, IGeneralPool {
             }
         }
         return scalingFactors;
+    }
+
+    // Recovery mode exits are not supported: tokens leave the pool only through the manager's exits
+    function _doRecoveryModeExit(
+        uint256[] memory,
+        uint256,
+        bytes memory
+    ) internal pure override returns (uint256, uint256[] memory) {
+        _revert(Errors.UNIMPLEMENTED);
     }
 }

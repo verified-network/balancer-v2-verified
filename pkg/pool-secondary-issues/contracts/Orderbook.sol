@@ -31,6 +31,18 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
     //mapping parties to trade time stamps
     mapping(address => uint256[]) private _trades;
 
+    //what a party is owed for a trade, and the pool tokens it must pay in to claim it
+    struct Claim {
+        address token;
+        uint256 amount;
+        uint256 bptIn;
+        bytes32 orderRef;
+        address counterparty;
+    }
+
+    //mapping party to trade time stamp to what the party can claim, deleted when claimed
+    mapping(address => mapping(uint256 => Claim)) private _claims;
+
     address private _security;
     address private _currency;
     address payable private _balancerManager;
@@ -61,7 +73,8 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
         IOrder.Params memory _params
     ) public onlyOwner returns(bytes32){
         require(_params.trade == IOrder.OrderType.Market || _params.trade == IOrder.OrderType.Limit);
-        _previousTs = block.timestamp == _previousTs ? _previousTs + 1 : block.timestamp;
+        //the nonce only ever increases, so order references and trade time stamps are never reused
+        _previousTs = block.timestamp > _previousTs ? block.timestamp : _previousTs + 1;
         bytes32 ref = keccak256(abi.encodePacked(_request.from, _previousTs));
         //fill up order details
         IOrder.order memory nOrder = IOrder.order({
@@ -86,26 +99,45 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
         uint256 _price,
         IPoolSwapStructs.SwapRequest memory _request
     ) public onlyOwner returns(uint256){
-        require(_orders[ref].status == IOrder.OrderStatus.Open, "Order is already filled");
+        require(_isLive(ref), "Order is already filled");
         require(_orders[ref].party == _request.from, "Sender is not order creator");
         bool buy = _orders[ref].tokenIn==_security ? false : true;
-        editOrderbook(_price, ref, buy);
         uint256 qty = _orders[ref].qty;
-        if(address(_request.tokenIn)==_security || address(_request.tokenIn)==_currency)
-            _orders[ref].qty = Math.add(_request.amount, qty);
+        if(address(_request.tokenIn)==_security || address(_request.tokenIn)==_currency){
+            //more of the order's own token is paid in
+            require(address(_request.tokenIn)==_orders[ref].tokenIn, "Order token mismatch");
+            qty = Math.add(qty, _request.amount);
+        }
+        else{
+            //pool tokens are paid in for some of the order's own token
+            require(address(_request.tokenOut)==_orders[ref].tokenIn, "Order token mismatch");
+            require(_request.amount <= qty, "Edit exceeds order quantity");
+            qty = Math.sub(qty, _request.amount);
+        }
+        _orders[ref].qty = qty;
+        if(qty == 0){
+            cancelOrderbook(ref, buy);
+            delete _orders[ref];
+        }
         else
-            _orders[ref].qty = Math.sub(_orders[ref].qty ,_request.amount);
+            editOrderbook(_price, ref, buy);
         return qty;
     }
 
-    function cancelOrder(bytes32 ref, address sender) public onlyOwner returns(uint256){
-        require(_orders[ref].status == IOrder.OrderStatus.Open, "Order is already filled");
+    function cancelOrder(bytes32 ref, address sender, address tokenOut) public onlyOwner returns(uint256){
+        require(_isLive(ref), "Order is already filled");
         require(_orders[ref].party == sender, "Sender is not order creator");
+        require(_orders[ref].tokenIn == tokenOut, "Order token mismatch");
         bool buy = _orders[ref].tokenIn==_security ? false : true;
         cancelOrderbook(ref, buy);
         uint256 qty = _orders[ref].qty;
         delete _orders[ref];
         return qty;
+    }
+
+    //open and partly filled orders can be edited, cancelled and traded
+    function _isLive(bytes32 ref) private view returns (bool) {
+        return _orders[ref].status == IOrder.OrderStatus.Open || _orders[ref].status == IOrder.OrderStatus.PartlyFilled;
     }
 
     //check if a buy order in the order book can execute over the prevailing (low) price passed to the function
@@ -173,6 +205,9 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
         //if market depth exists, then fill order at one or more price points in the order book
         for (i = 0; i < _marketOrders.length; i++) {
             if (_orders[ref].qty == 0) break;
+            //a counter order is only traded in the iteration it is looked at
+            bestBid = "";
+            bestOffer = "";
             if (
                 _marketOrders[i].ref != ref && //orders can not be matched with themselves
                 _orders[_marketOrders[i].ref].party != _orders[ref].party && //orders posted by a party can not be matched by a counter offer by the same party
@@ -250,6 +285,16 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
                 }
             }
         }
+        //counter orders taken out of the orderbook to be looked at, but not filled, go back into it
+        for (i = 0; i < _marketOrders.length; i++) {
+            bytes32 cref = _marketOrders[i].ref;
+            if (cref == "" || !_isLive(cref)) continue;
+            bool cbuy = _orders[cref].tokenIn==_currency;
+            if (!inOrderbook(cref, cbuy)) {
+                if (cbuy) insertBuyOrder(_marketOrders[i].price, cref);
+                else insertSellOrder(_marketOrders[i].price, cref);
+            }
+        }
         //remove filled order from orderbook
         if(_orders[ref].status == IOrder.OrderStatus.Filled){
             bool buy = _orders[ref].tokenIn==_security ? false : true;
@@ -257,22 +302,50 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
         }
         return ref;
     }
-    
+
     function reportTrade(bytes32 _ref, bytes32 _cref, uint256 securityTraded, uint256 currencyTraded) private {
         _previousTs = _previousTs + 1;
         uint256 oIndex = _previousTs;
         ITrade.trade memory tradeToReport = ITrade.trade({
             partyRef: _ref,
             partyAddress:  _orders[_ref].party,
-            counterpartyRef: _cref,            
+            counterpartyRef: _cref,
             dt: oIndex,
             securityTraded: securityTraded,
             currencyTraded: currencyTraded
-        });                 
+        });
         _tradeRefs[_orders[_ref].party][oIndex] = tradeToReport;
-        _tradeRefs[_orders[_cref].party][oIndex] = tradeToReport;        
+        _tradeRefs[_orders[_cref].party][oIndex] = tradeToReport;
         _trades[_orders[_ref].party].push(tradeToReport.dt);
         _trades[_orders[_cref].party].push(tradeToReport.dt);
+        //the seller is owed currency for the security sold, the buyer security for the currency paid
+        (bytes32 sellRef, bytes32 buyRef) = _orders[_ref].tokenIn==_security ? (_ref, _cref) : (_cref, _ref);
+        address seller = _orders[sellRef].party;
+        address buyer = _orders[buyRef].party;
+        _claims[seller][oIndex] = Claim({
+            token: _currency,
+            amount: currencyTraded,
+            bptIn: securityTraded,
+            orderRef: sellRef,
+            counterparty: buyer
+        });
+        _claims[buyer][oIndex] = Claim({
+            token: _security,
+            amount: securityTraded,
+            bptIn: currencyTraded,
+            orderRef: buyRef,
+            counterparty: seller
+        });
+    }
+
+    //claims what a party is owed for a trade, which can be done only once
+    function claimTrade(address _party, uint256 _timestamp) external onlyOwner returns(ITrade.trade memory tradeToReport, Claim memory claim){
+        claim = _claims[_party][_timestamp];
+        require(claim.token != address(0), "No trade to claim");
+        tradeToReport = _tradeRefs[_party][_timestamp];
+        delete _claims[_party][_timestamp];
+        delete _tradeRefs[_party][_timestamp];
+        removeTrade(_party, _timestamp);
     }
 
     function getOrder(bytes32 _ref) external override view returns(IOrder.order memory){
@@ -290,10 +363,13 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
     }
 
     function removeTrade(address _party, uint256 _timestamp) public onlyOwner {
-        uint256 length = _trades[_party].length;
-        for(uint256 i=0; i<length; i++){
-            if(_trades[_party][i]==_timestamp)
-                delete _trades[_party][i];
+        uint256[] storage trades = _trades[_party];
+        for(uint256 i=0; i<trades.length; i++){
+            if(trades[i]==_timestamp){
+                trades[i] = trades[trades.length - 1];
+                trades.pop();
+                return;
+            }
         }
     }
     
@@ -317,23 +393,28 @@ contract Orderbook is IOrder, ITrade, Ownable, Heap{
         uint256 _price
     ) external override {
         require(msg.sender==_balancerManager || msg.sender==owner(), "Unauthorized access");
-        _orders[_orderRef].qty = _orders[_orderRef].qty + _qty;
+        require(_orders[_orderRef].party != address(0), "Order does not exist");
+        _orders[_orderRef].qty = Math.add(_orders[_orderRef].qty, _qty);
         _orders[_orderRef].status = OrderStatus.Open;
-        //push to order book
-        if(_orders[_orderRef].tokenIn==_security)
-            //sell order
-            insertSellOrder(_price, _orderRef);    
-        else if(_orders[_orderRef].tokenIn==_currency)
-            //buy order
+        //push to order book, or reprice the order if it is still in it
+        bool buy = _orders[_orderRef].tokenIn==_currency;
+        if(inOrderbook(_orderRef, buy))
+            editOrderbook(_price, _orderRef, buy);
+        else if(buy)
             insertBuyOrder(_price, _orderRef);
+        else
+            insertSellOrder(_price, _orderRef);
     }
 
-    function orderFilled(bytes32 partyRef, bytes32 counterpartyRef, uint256 executionDate) external override {
+    function orderFilled(bytes32 partyRef, bytes32 counterpartyRef, uint256 /*executionDate*/) external override {
         require(msg.sender==_balancerManager || msg.sender==owner(), "Unauthorized access");
-        delete _orders[partyRef];
-        delete _orders[counterpartyRef];
-        delete _tradeRefs[_orders[partyRef].party][executionDate];
-        delete _tradeRefs[_orders[counterpartyRef].party][executionDate];
+        //a trade is settled when one of its parties claims it, and the other party may not have claimed it yet: each party's record of the
+        //trade is deleted when that party claims it, since the claim reports it to the manager
+        //partly filled orders still hold unfilled quantities that can be traded or cancelled
+        if(_orders[partyRef].status == IOrder.OrderStatus.Filled)
+            delete _orders[partyRef];
+        if(_orders[counterpartyRef].status == IOrder.OrderStatus.Filled)
+            delete _orders[counterpartyRef];
     }
 
 }
